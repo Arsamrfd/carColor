@@ -229,6 +229,89 @@ local function wildToLua(p)
   return '^' .. p .. '$'
 end
 
+
+---------------------------------------------------------------------------
+-- SHAPE-BASED DETECTION (used when names don't tell us what a mesh is)
+--   rims   = meshes inside the car's wheel nodes that are smaller than the tyre
+--   panels = classified by where their center sits on the car (front/rear, low/high, side)
+---------------------------------------------------------------------------
+local function geometry(db, idx)
+  if db.geo then return db.geo end
+  local geo = { lists = {}, info = 'not run' }
+  db.geo = geo
+  local ok, err = pcall(function()
+    local root = getRoot(idx)
+    local wn = root:findNodes('{ WHEEL_LF, WHEEL_RF, WHEEL_LR, WHEEL_RR }')
+    if #wn == 0 then geo.info = 'no WHEEL_xx nodes found'; return end
+
+    -- which db meshes live inside the wheel nodes
+    local wm = wn:findMeshes(db.filter)
+    local wheelSet, wheelList, maxR = {}, {}, 0
+    for i = 1, #db.low do
+      db.all:at(i, db.tmp)
+      if db.tmp:countMatches(wm) > 0 then
+        local _, r = db.all:boundingSphere(i)
+        r = r or 0
+        wheelSet[i] = true
+        wheelList[#wheelList + 1] = { i = i, r = r }
+        if r > maxR then maxR = r end
+      end
+    end
+    local rims = {}
+    for _, w in ipairs(wheelList) do
+      local n = db.low[w.i]
+      if w.r > 0.05 and w.r < maxR * 0.9 and not has(n, 'tyre', 'tire', 'brake', 'disc', 'disk', 'caliper') then
+        rims[#rims + 1] = w.i
+      end
+    end
+    geo.lists.rims = rims
+
+    -- car axes from the wheel nodes: which way is "front"
+    local lf, lr = root:findNodes('WHEEL_LF'), root:findNodes('WHEEL_LR')
+    if #lf == 0 or #lr == 0 then geo.info = 'wheels: ' .. #rims .. ' rim meshes; no axle info for panels'; return end
+    local pf, pr = lf:getPosition(), lr:getPosition()
+    local lon, lat = 'z', 'x'
+    if math.abs(pf.x - pr.x) > math.abs(pf.z - pr.z) then lon, lat = 'x', 'z' end
+    local sign = (pf[lon] - pr[lon]) >= 0 and 1 or -1
+
+    -- candidate body panels
+    local cands = {}
+    local L0, L1, H0, H1, W1 = 1e9, -1e9, 1e9, -1e9, 0
+    for i = 1, #db.low do
+      local n = db.low[i]
+      if n ~= '' and not wheelSet[i] and not hasList(n, NOT_PAINT) and not isInterior(n) then
+        local c, r = db.all:boundingSphere(i)
+        if c and r and r > 0.04 then
+          local l = c[lon] * sign
+          cands[#cands + 1] = { i = i, l = l, y = c.y, w = math.abs(c[lat]), r = r }
+          L0, L1 = math.min(L0, l - r), math.max(L1, l + r)
+          H0, H1 = math.min(H0, c.y - r), math.max(H1, c.y + r)
+          W1 = math.max(W1, math.abs(c[lat]) + r)
+        end
+      end
+    end
+    local len, hgt = L1 - L0, H1 - H0
+    if #cands == 0 or len < 1 or hgt < 0.3 or W1 < 0.3 then geo.info = 'wheels ok; body shape unusable'; return end
+
+    for _, k in ipairs({ 'fbumper', 'rbumper', 'hood', 'trunk', 'doors' }) do geo.lists[k] = {} end
+    for _, m in ipairs(cands) do
+      local u, v, w, size = (m.l - L0) / len, (m.y - H0) / hgt, m.w / W1, m.r / len
+      local part
+      if size < 0.42 then
+        if u > 0.78 and v < 0.5 then part = 'fbumper'
+        elseif u < 0.22 and v < 0.5 then part = 'rbumper'
+        elseif u >= 0.5 and u <= 0.9 and v >= 0.45 and w < 0.65 then part = 'hood'
+        elseif u <= 0.3 and v >= 0.5 and w < 0.65 then part = 'trunk'
+        elseif u > 0.28 and u < 0.72 and w > 0.6 and v > 0.2 and v < 0.85 then part = 'doors' end
+      end
+      if part then local l = geo.lists[part]; l[#l + 1] = m.i end
+    end
+    geo.info = string.format('shape: %d candidate panels, axis %s%s', #cands, sign > 0 and '+' or '-', lon)
+  end)
+  if not ok then geo.info = 'shape detection error: ' .. tostring(err) end
+  return geo
+end
+
 local function selectByOverride(db, spec)
   local pats = {}
   for tok in spec:gmatch('[^,]+') do pats[#pats + 1] = wildToLua(tok) end
@@ -239,8 +322,9 @@ local function selectByOverride(db, spec)
   return out
 end
 
-local function selectAuto(db, part)
+local function selectAuto(db, part, idx)
   local out = {}
+  local srcLabel = 'name'
   local function add(fn) for i, n in ipairs(db.low) do if fn(n) then out[#out + 1] = i end end end
   if part == 'body' then
     local seen = {}
@@ -261,8 +345,13 @@ local function selectAuto(db, part)
     end
   elseif AUTO[part] then
     add(AUTO[part])
+    if #out == 0 and (part == 'rims' or part == 'doors' or part == 'fbumper' or part == 'rbumper'
+        or part == 'trunk' or part == 'hood') then
+      local g = geometry(db, idx).lists[part]
+      if g and #g > 0 then out = g; srcLabel = 'shape' end
+    end
   end
-  return out
+  return out, srcLabel
 end
 
 -- meshes (as indices into db.all) that belong to a part
@@ -273,7 +362,7 @@ local function getSel(idx, part)
   if not list then
     local o = CAR_OVERRIDES[carID(idx)]
     if o and o[part] then list = selectByOverride(db, o[part]); db.sel[part .. '_src'] = 'override'
-    else list = selectAuto(db, part); db.sel[part .. '_src'] = 'auto' end
+    else local l, how = selectAuto(db, part, idx); list = l; db.sel[part .. '_src'] = how end
     db.sel[part] = list
   end
   return db, list
@@ -503,6 +592,7 @@ local function diagnostics()
       det[#det + 1] = part .. '=' .. (list and #list or 0)
     end
     lines[#lines + 1] = 'detected: ' .. table.concat(det, ' ')
+    lines[#lines + 1] = 'shape detection: ' .. tostring(geometry(db, carIndex0).info)
     lines[#lines + 1] = '--- mesh names ---'
     for _, n in ipairs(db.names) do lines[#lines + 1] = n end
   end
