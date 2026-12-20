@@ -8,10 +8,9 @@
 
   Open / close panel:  F7  or the PAINT button on the left edge of the screen.
 
-  FIRST THING TO DO FOR EACH CAR:
-  Open the panel, click "MESH NAMES", find the real mesh names of your car (hood, doors...)
-  and put them in CAR_OVERRIDES below. The "matched meshes" counter under the part buttons
-  turns red when a part matches nothing (= nothing will change color).
+  NO PER-CAR SETUP NEEDED: parts (hood, doors, bumpers, trunk, rims, interior) are detected
+  automatically from each car's mesh names. If a car uses odd names and a part is wrong,
+  press MESH INFO / COPY INFO in the panel and add a fix to CAR_OVERRIDES for that car only.
 ]]
 
 ---------------------------------------------------------------------------
@@ -20,21 +19,8 @@
 local OPEN_KEY = ui.KeyIndex.F7
 local DEBUG_INPUT = false   -- true = shows mouse position / hover state at the bottom of the panel
 
--- Mesh name patterns for each part. Comma-separated, * and ? wildcards.
--- (commas are wrapped in { } automatically, that is what CSP's mesh filter needs)
-local DEFAULT_MESHES = {
-  body    = 'BODY*,CARPAINT*,SHELL*',
-  doors   = 'DOOR*',
-  fbumper = 'BUMPER_F*,FRONT_BUMPER*,BUMPER_FRONT*',
-  trunk   = 'TRUNK*,BOOT*',
-  rbumper = 'BUMPER_R*,REAR_BUMPER*,BUMPER_REAR*',
-  hood    = 'HOOD*,BONNET*',
-  rims    = 'RIM*,WHEEL_?_?*,*_RIM',
-  dash    = 'DASH*',
-  seats   = 'SEAT*',
-  intAll  = 'INT_*,INTERIOR*,DASH*,SEAT*,DOORCARD*',
-}
-
+-- OPTIONAL, only for cars where auto-detection picks the wrong meshes.
+-- Comma-separated names, * and ? wildcards, not case sensitive.
 -- Example: CAR_OVERRIDES['lexus_lfa'] = { hood = 'Hood_Paint', doors = 'Door_FL,Door_FR,Door_RL,Door_RR' }
 local CAR_OVERRIDES = {
   -- ['your_car_id'] = { hood = '...', doors = '...' },
@@ -126,8 +112,6 @@ local carIndex0 = 0
 local mine = {}              -- my settings [partId] = { r,g,b, met, sharp, clear, coat, custom }
 local saved = {}             -- last confirmed copy of `mine` (X button reverts to this)
 local remote = {}            -- remote[carIndex][partId] = settings (+ .applied flag)
-local orig = {}              -- orig[carIndex] = { id = carID, [partId] = { {tex=..., props={...}}, ... } }
-local uniqueDone = {}        -- materials already made unique
 local panelOpen = false
 local panelPos = nil
 local panelH = 800
@@ -138,8 +122,7 @@ local store = ac.storage { data = '' }
 local uiTime = 0
 local previewAngle = 1
 local shot, shotFailed
-local matchCache, matchCacheT = {}, -10
-local meshNames, showMeshes = nil, false
+local showMeshes = false
 
 local OFF = { r = 0, g = 0, b = 0, met = 0, sharp = 0, clear = 0, custom = false }
 
@@ -156,104 +139,182 @@ end
 
 local function carID(idx) return ac.getCarID(idx) end
 
--- CSP mesh filters need { } around anything with commas
-local function Q(s)
-  if not s then return nil end
-  s = s:gsub('^%s+', ''):gsub('%s+$', '')
-  if s == '' then return nil end
-  if s:find(',', 1, true) and s:sub(1, 1) ~= '{' then return '{ ' .. s .. ' }' end
-  return s
-end
-
-local function meshQuery(idx, part)
-  local o = CAR_OVERRIDES[carID(idx)]
-  return Q((o and o[part]) or DEFAULT_MESHES[part])
-end
-
 local function getRoot(idx)
   local root = ac.findNodes('carRoot:' .. idx)
   if not root or #root == 0 then return nil end
   return root
 end
 
-local function getRefs(idx, part)
-  local q = meshQuery(idx, part)
-  if not q then return nil end
+---------------------------------------------------------------------------
+-- MESH DATABASE  (finds every mesh of a car once, then detects parts by name - no per-car setup needed)
+---------------------------------------------------------------------------
+-- several ways to list all meshes; the first one that returns something wins
+local ENUM_FILTERS = { '*', '?*', '{ * }', '{ lod:A }', '{ ?* }', '?' }
+
+local meshDB = {}      -- meshDB[carIndex] = { id, all, names, low, sel, orig, uniq, tmp, filter }
+local dbError = {}     -- dbError[carIndex] = text explaining why the list is empty
+
+local function buildDB(idx)
+  local id = carID(idx)
+  local db = meshDB[idx]
+  if db and db.id == id then return db end
   local root = getRoot(idx)
-  if not root then return nil end
-  local refs = root:findMeshes(q)
-  if not refs or #refs == 0 then return nil end
-  return refs
+  if not root then dbError[idx] = 'car root node not found (carRoot:' .. idx .. ')'; return nil end
+  local all, used
+  for _, f in ipairs(ENUM_FILTERS) do
+    local ok, r = pcall(function() return root:findMeshes(f) end)
+    if ok and r and #r > 0 then all, used = r, f; break end
+  end
+  if not all then dbError[idx] = 'car root found, but no filter listed any mesh'; return nil end
+
+  db = { id = id, all = all, filter = used, names = {}, low = {}, sel = {}, orig = {}, uniq = {},
+         tmp = ac.emptySceneReference() }
+  for i = 1, math.min(#all, 3000) do
+    local n = all:name(i) or ''
+    db.names[i] = n
+    db.low[i] = n:lower()
+    -- remember original texture + shading so DEFAULT can really restore the paint
+    local e = { tex = all:getTextureSlotFilename(i, 'txDiffuse'), props = {} }
+    for _, p in ipairs(REMEMBER_PROPS) do
+      if all:getMaterialPropertyIndex(i, p) then e.props[p] = all:getMaterialPropertyValue(i, p) end
+    end
+    db.orig[i] = e
+  end
+  meshDB[idx] = db
+  dbError[idx] = nil
+  return db
+end
+
+-- name matching helpers (case-insensitive, plain text)
+local function has(n, ...)
+  for _, k in ipairs({ ... }) do if n:find(k, 1, true) then return true end end
+  return false
+end
+
+local function hasList(n, list)
+  for _, k in ipairs(list) do if n:find(k, 1, true) then return true end end
+  return false
+end
+
+local NOT_PAINT = { 'glass', 'window', 'windscr', 'windsh', 'tyre', 'tire', 'brake', 'disc', 'disk', 'caliper',
+  'light', 'lamp', 'lens', 'headl', 'taill', 'seat', 'dash', 'steer', 'cockpit', 'console', 'pedal', 'belt',
+  'exhaust', 'plate', 'logo', 'badge', 'wiper', 'shadow', 'collider', 'dummy', 'driver', 'shifter', 'needle',
+  'gauge', 'dial', 'display', 'blur', 'hub', 'suspens', 'engine', 'interior', 'carpet', 'floor', 'mirror_glass',
+  'wheel', 'grill', 'vent', 'rubber', 'chrome_tip', 'undercar', 'underbody', 'sticker', 'decal' }
+
+local function isRim(n)
+  if has(n, 'tyre', 'tire', 'steer', 'brake', 'disc', 'disk', 'caliper', 'arch', 'well') then return false end
+  return n:find('^rim') ~= nil or n:find('[_%.%- ]rim') ~= nil or n:find('rim$') ~= nil or has(n, 'wheel')
+end
+local function isInterior(n)
+  return has(n, 'interior', 'dash', 'seat', 'steer', 'cockpit', 'console', 'doorcard', 'door_card', 'pedal')
+      or n:find('^int[_%d]') ~= nil or n:find('[_%.%- ]int[_%d]') ~= nil
+end
+
+local AUTO = {
+  hood    = function(n) return has(n, 'hood', 'bonnet', 'bonet') end,
+  doors   = function(n) return has(n, 'door') and not has(n, 'card', 'int', 'handle', 'mirror', 'glass', 'window', 'lock') end,
+  fbumper = function(n) return has(n, 'bump') and (has(n, 'front', '_f', 'frnt', 'fr_') or n:find('^f[_%d]') ~= nil) end,
+  rbumper = function(n) return has(n, 'bump') and (has(n, 'rear', 'back', '_r', 'rr_') or n:find('^r[_%d]') ~= nil) end,
+  trunk   = function(n) return has(n, 'trunk', 'boot', 'tailgate', 'hatch', 'decklid') end,
+  rims    = isRim,
+  dash    = function(n) return has(n, 'dash') end,
+  seats   = function(n) return has(n, 'seat') end,
+  intAll  = isInterior,
+}
+
+local function wildToLua(p)
+  p = p:lower():gsub('%s+', '')
+  p = p:gsub('[%^%$%(%)%%%.%[%]%+%-]', '%%%0'):gsub('%*', '.*'):gsub('%?', '.')
+  return '^' .. p .. '$'
+end
+
+local function selectByOverride(db, spec)
+  local pats = {}
+  for tok in spec:gmatch('[^,]+') do pats[#pats + 1] = wildToLua(tok) end
+  local out = {}
+  for i, n in ipairs(db.low) do
+    for _, p in ipairs(pats) do if n:find(p) then out[#out + 1] = i; break end end
+  end
+  return out
+end
+
+local function selectAuto(db, part)
+  local out = {}
+  local function add(fn) for i, n in ipairs(db.low) do if fn(n) then out[#out + 1] = i end end end
+  if part == 'body' then
+    local seen = {}
+    for i, n in ipairs(db.low) do
+      local paintish = has(n, 'body', 'carpaint', 'paint', 'shell', 'chassis', 'exterior', 'fender', 'wing', 'roof',
+        'spoiler', 'skirt', 'diffuser', 'splitter', 'pillar', 'panel', 'quarter', 'sill')
+        or AUTO.hood(n) or AUTO.doors(n) or AUTO.fbumper(n) or AUTO.rbumper(n) or AUTO.trunk(n)
+      if paintish and not hasList(n, NOT_PAINT) then
+        seen[i] = true; out[#out + 1] = i
+      end
+    end
+    if #out == 0 then   -- fallback: every mesh that does not look like glass/tyre/interior/lights...
+      for i, n in ipairs(db.low) do
+        if n ~= '' and not hasList(n, NOT_PAINT) and not isInterior(n) then
+          out[#out + 1] = i
+        end
+      end
+    end
+  elseif AUTO[part] then
+    add(AUTO[part])
+  end
+  return out
+end
+
+-- meshes (as indices into db.all) that belong to a part
+local function getSel(idx, part)
+  local db = buildDB(idx)
+  if not db then return nil end
+  local list = db.sel[part]
+  if not list then
+    local o = CAR_OVERRIDES[carID(idx)]
+    if o and o[part] then list = selectByOverride(db, o[part]); db.sel[part .. '_src'] = 'override'
+    else list = selectAuto(db, part); db.sel[part .. '_src'] = 'auto' end
+    db.sel[part] = list
+  end
+  return db, list
 end
 
 ---------------------------------------------------------------------------
 -- APPLY COLORS TO A CAR
 ---------------------------------------------------------------------------
--- Remember original textures / shading of every part BEFORE the first change,
--- so DEFAULT can bring the real paint back (the old version could not).
-local function ensureCaptured(idx)
-  local id = carID(idx)
-  local o = orig[idx]
-  if o and o.id == id then return end
-  if not getRoot(idx) then return end
-  o = { id = id }
-  orig[idx] = o
-  for part in pairs(PART_INDEX) do
-    local refs = getRefs(idx, part)
-    if refs then
-      local list = {}
-      for i = 1, #refs do
-        local e = { tex = refs:getTextureSlotFilename(i, 'txDiffuse'), props = {} }
-        for _, p in ipairs(REMEMBER_PROPS) do
-          if refs:getMaterialPropertyIndex(i, p) then e.props[p] = refs:getMaterialPropertyValue(i, p) end
-        end
-        list[i] = e
-      end
-      o[part] = list
-    end
-  end
-end
-
-local function restorePart(idx, part, refs)
-  local forced = ORIGINAL_TEX[carID(idx)] and ORIGINAL_TEX[carID(idx)][part]
-  if forced then refs:setMaterialTexture('txDiffuse', forced) end
-  local list = orig[idx] and orig[idx][part]
-  if not list then return end
-  for i = 1, #refs do
-    local e = list[i]
-    if e then
-      local r = refs:at(i)
-      if not forced and e.tex and e.tex ~= '' then r:setMaterialTexture('txDiffuse', e.tex) end
-      for p, v in pairs(e.props) do r:setMaterialProperty(p, v) end
-    end
-  end
-end
-
 -- returns true when the car + meshes were found (so the caller can retry later if not)
 local function applyPart(idx, part, s)
-  local refs = getRefs(idx, part)
-  if not refs then return false end
-  ensureCaptured(idx)
+  local db, list = getSel(idx, part)
+  if not db then return false end
+  local ref = db.tmp
+  local forced = ORIGINAL_TEX[carID(idx)] and ORIGINAL_TEX[carID(idx)][part]
 
-  local key = idx .. ':' .. part
-  if not uniqueDone[key] then refs:ensureUniqueMaterials(); uniqueDone[key] = true end
-
-  if not s or not s.custom then
-    restorePart(idx, part, refs)
-    return true
+  local custom = s and s.custom
+  local col, met, sharp, clear
+  if custom then
+    col = rgbm(s.r / 255, s.g / 255, s.b / 255, 1)
+    met, sharp, clear = s.met / 100, s.sharp / 100, s.clear / 100
   end
 
-  local col = rgb(s.r / 255, s.g / 255, s.b / 255)
-  local met, sharp, clear = s.met / 100, s.sharp / 100, s.clear / 100
-
-  refs:setMaterialTexture('txDiffuse', rgbm(col.r, col.g, col.b, 1))   -- solid paint color
-  refs:setMaterialProperty('ksDiffuse', 0.55 * (1 - met * 0.6))
-  refs:setMaterialProperty('ksAmbient', 0.35)
-  refs:setMaterialProperty('ksSpecular', 0.15 + met * 1.1)                -- metallic
-  refs:setMaterialProperty('ksSpecularEXP', 10 + sharp * 390)              -- sharpness
-  refs:setMaterialProperty('fresnelEXP', 2 + clear * 6)                    -- clear coat
-  refs:setMaterialProperty('fresnelMaxLevel', 0.1 + clear * 0.9)
-  refs:setMaterialProperty('fresnelC', 0.05 + clear * 0.15)
+  for _, i in ipairs(list) do
+    db.all:at(i, ref)
+    if not db.uniq[i] then ref:ensureUniqueMaterials(); db.uniq[i] = true end
+    if not custom then
+      local e = db.orig[i]
+      local tex = forced or (e and e.tex)
+      if tex and tex ~= '' then ref:setMaterialTexture('txDiffuse', tex) end
+      if e then for p, v in pairs(e.props) do ref:setMaterialProperty(p, v) end end
+    else
+      ref:setMaterialTexture('txDiffuse', col)                                   -- solid paint color
+      ref:setMaterialProperty('ksDiffuse', 0.55 * (1 - met * 0.6))
+      ref:setMaterialProperty('ksAmbient', 0.35)
+      ref:setMaterialProperty('ksSpecular', 0.15 + met * 1.1)                    -- metallic
+      ref:setMaterialProperty('ksSpecularEXP', 10 + sharp * 390)                  -- sharpness
+      ref:setMaterialProperty('fresnelEXP', 2 + clear * 6)                        -- clear coat
+      ref:setMaterialProperty('fresnelMaxLevel', 0.1 + clear * 0.9)
+      ref:setMaterialProperty('fresnelC', 0.05 + clear * 0.15)
+    end
+  end
   return true
 end
 
@@ -307,10 +368,7 @@ end
 ac.onClientConnected(function(connectedIndex)
   if type(connectedIndex) == 'number' then
     remote[connectedIndex] = nil
-    orig[connectedIndex] = nil
-    for k in pairs(uniqueDone) do
-      if k:match('^' .. connectedIndex .. ':') then uniqueDone[k] = nil end
-    end
+    meshDB[connectedIndex] = nil
   end
   setTimeout(sendAllMine, 3)
 end)
@@ -426,28 +484,29 @@ local function flowChips(items, iw, isActive, onClick)
 end
 
 local function matchCount(part)
-  if uiTime - matchCacheT > 2 then matchCache = {}; matchCacheT = uiTime end
-  local v = matchCache[part]
-  if v == nil then
-    local r = getRefs(carIndex0, part)
-    v = r and #r or 0
-    matchCache[part] = v
-  end
-  return v
+  local db, list = getSel(carIndex0, part)
+  if not db then return 0, nil end
+  return #list, db.sel[part .. '_src']
 end
 
-local function loadMeshNames()
-  meshNames = {}
-  local root = getRoot(carIndex0)
-  local all = root and root:findMeshes('*')
-  if all then
-    local seen = {}
-    for i = 1, math.min(#all, 2000) do
-      local n = all:name(i)
-      if n and not seen[n] then seen[n] = true; meshNames[#meshNames + 1] = n end
+local function diagnostics()
+  local lines = { 'CAR ID: ' .. tostring(carID(carIndex0)) }
+  local db = buildDB(carIndex0)
+  if not db then
+    lines[#lines + 1] = 'PROBLEM: ' .. tostring(dbError[carIndex0] or 'unknown')
+  else
+    lines[#lines + 1] = 'mesh list filter that worked: ' .. db.filter
+    lines[#lines + 1] = 'meshes: ' .. #db.names
+    local det = {}
+    for _, part in ipairs(APPLY_ORDER) do
+      local _, list = getSel(carIndex0, part)
+      det[#det + 1] = part .. '=' .. (list and #list or 0)
     end
+    lines[#lines + 1] = 'detected: ' .. table.concat(det, ' ')
+    lines[#lines + 1] = '--- mesh names ---'
+    for _, n in ipairs(db.names) do lines[#lines + 1] = n end
   end
-  table.sort(meshNames)
+  return table.concat(lines, '\n')
 end
 
 ---------------------------------------------------------------------------
@@ -521,10 +580,10 @@ local function drawBody()
   flowChips(items, IW, function(it) return curPart == it.id end, function(it) selectPart(it.id); s = cur() end)
 
   -- how many meshes does this part actually match?
-  local n = matchCount(curPart)
+  local n, how = matchCount(curPart)
   ui.pushStyleColor(ui.StyleColor.Text, n > 0 and C.dim or C.bad)
-  ui.text(n > 0 and string.format('matched meshes: %d', n)
-          or 'matched meshes: 0 (wrong mesh names)')
+  ui.text(n > 0 and string.format('meshes found: %d (%s)', n, how or '?')
+          or 'meshes found: 0  (press MESH INFO below)')
   ui.popStyleColor()
   ui.pushStyleColor(ui.StyleColor.Text, C.dim)
   ui.text('car id: ' .. tostring(carID(carIndex0)))
@@ -592,21 +651,22 @@ local function drawBody()
 
   if changed then commit(true) end   -- live preview on my own car
 
-  -- mesh name finder (to fill CAR_OVERRIDES)
+  -- diagnostics: shows what the script found on this car, and copies it for support
   ui.offsetCursorY(10)
-  if chip(showMeshes and 'HIDE MESH NAMES' or 'MESH NAMES', false) then
-    showMeshes = not showMeshes
-    if showMeshes then loadMeshNames() end
-  end
-  if showMeshes and meshNames then
-    ui.sameLine(0, 4)
-    if chip('COPY ALL', false) then
-      ui.setClipboardText('CAR ID: ' .. tostring(carID(carIndex0)) .. '\n' .. table.concat(meshNames, '\n'))
+  if chip(showMeshes and 'HIDE MESH INFO' or 'MESH INFO', false) then showMeshes = not showMeshes end
+  ui.sameLine(0, 4)
+  if chip('COPY INFO', false) then ui.setClipboardText(diagnostics()) end
+  if showMeshes then
+    local db = buildDB(carIndex0)
+    ui.pushStyleColor(ui.StyleColor.Text, db and C.good or C.bad)
+    ui.textWrapped(db and string.format('%d meshes found (filter "%s")', #db.names, db.filter)
+                      or ('PROBLEM: ' .. tostring(dbError[carIndex0] or 'unknown')))
+    ui.popStyleColor()
+    if db then
+      ui.childWindow('##meshlist', vec2(IW, 150), true, ui.WindowFlags.None, function()
+        for i = 1, math.min(#db.names, 400) do ui.text(db.names[i]) end
+      end)
     end
-    ui.childWindow('##meshlist', vec2(IW, 150), true, ui.WindowFlags.None, function()
-      for i = 1, math.min(#meshNames, 400) do ui.text(meshNames[i]) end
-      if #meshNames > 400 then ui.text('... +' .. (#meshNames - 400) .. ' more (use COPY ALL)') end
-    end)
   end
 
   if DEBUG_INPUT then
