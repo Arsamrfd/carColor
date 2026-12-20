@@ -93,6 +93,7 @@ local carIndex0 = 0
 local appliedBy = {}      -- [carIndex][partId] = table (what we applied; used to avoid reapplying)
 local mine = {}           -- my own saved settings [partId] = { r,g,b, met, sharp, clear, coat, custom }
 local panelOpen = false
+local panelPos = nil
 local curTab, curPart = 1, 'body'
 local pickerColor = rgb(0.9, 0.4, 0.05)
 local hexText = 'E6660D'
@@ -253,11 +254,18 @@ end
 -- THE PANEL
 ---------------------------------------------------------------------------
 local function drawPanel()
-  -- title
+  -- title (drag the title bar to move the panel)
+  local titleCursor = ui.getCursor()
+  ui.invisibleButton('##drag', vec2(ui.windowWidth() - 60, 28))
+  if ui.itemActive() and ui.mouseDown(ui.MouseButton.Left) then
+    panelPos = panelPos + ui.mouseDelta()
+  end
+  if ui.itemHovered() then ui.setMouseCursor(ui.MouseCursor.ResizeAll) end
+  ui.setCursor(titleCursor)
   ui.pushFont(ui.Font.Title)
   ui.text('Pick New Color')
   ui.popFont()
-  ui.sameLine(ui.windowWidth() - 32)
+  ui.sameLine(ui.windowWidth() - 36)
   if chip('X', false, 24) then panelOpen = false end
   ui.separator()
 
@@ -374,12 +382,13 @@ function script.update(dt)
 end
 
 function script.drawUI(dt)
-  -- small paint button on the left edge
-  ui.transparentWindow('mmcPaintBtn', vec2(0, ui.windowSize().y * 0.45), vec2(44, 44), function()
+  -- small paint button on the left edge (inputs = true so it can be clicked)
+  ui.transparentWindow('mmcPaintBtn', vec2(8, ui.windowSize().y * 0.45), vec2(64, 34), true, true, function()
     ui.pushStyleColor(ui.StyleColor.Button, C.accent)
     ui.pushStyleColor(ui.StyleColor.ButtonHovered, C.accentH)
-    if ui.button('PAINT', vec2(44, 44)) then panelOpen = not panelOpen end
-    ui.popStyleColor(2)
+    ui.pushStyleColor(ui.StyleColor.Text, rgbm(1, 1, 1, 1))
+    if ui.button('PAINT', vec2(64, 34)) then panelOpen = not panelOpen end
+    ui.popStyleColor(3)
   end)
 
   if not panelOpen then return end
@@ -391,7 +400,8 @@ function script.drawUI(dt)
   ui.pushStyleVar(ui.StyleVar.WindowRounding, 14)
   ui.pushStyleVar(ui.StyleVar.FrameRounding, 8)
   ui.pushStyleVar(ui.StyleVar.WindowPadding, vec2(12, 10))
-  ui.toolWindow('mmcColorStudio', vec2(ui.windowSize().x * 0.5 - 220, 60), vec2(440, 760), false, drawPanel)
+  if not panelPos then panelPos = vec2(ui.windowSize().x * 0.5 - 220, 60) end
+  ui.toolWindow('mmcColorStudio', panelPos, vec2(440, 760), false, true, drawPanel)
   ui.popStyleVar(3)
   ui.popStyleColor(5)
 end
