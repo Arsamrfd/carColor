@@ -524,7 +524,10 @@ local function drawBody()
   local n = matchCount(curPart)
   ui.pushStyleColor(ui.StyleColor.Text, n > 0 and C.dim or C.bad)
   ui.text(n > 0 and string.format('matched meshes: %d', n)
-          or 'matched meshes: 0  -> nothing will change. Fix mesh names in CAR_OVERRIDES')
+          or 'matched meshes: 0 (wrong mesh names)')
+  ui.popStyleColor()
+  ui.pushStyleColor(ui.StyleColor.Text, C.dim)
+  ui.text('car id: ' .. tostring(carID(carIndex0)))
   ui.popStyleColor()
 
   -- RGB sliders in one row
@@ -597,7 +600,9 @@ local function drawBody()
   end
   if showMeshes and meshNames then
     ui.sameLine(0, 4)
-    if chip('COPY ALL', false) then ui.setClipboardText(table.concat(meshNames, '\n')) end
+    if chip('COPY ALL', false) then
+      ui.setClipboardText('CAR ID: ' .. tostring(carID(carIndex0)) .. '\n' .. table.concat(meshNames, '\n'))
+    end
     ui.childWindow('##meshlist', vec2(IW, 150), true, ui.WindowFlags.None, function()
       for i = 1, math.min(#meshNames, 400) do ui.text(meshNames[i]) end
       if #meshNames > 400 then ui.text('... +' .. (#meshNames - 400) .. ' more (use COPY ALL)') end
